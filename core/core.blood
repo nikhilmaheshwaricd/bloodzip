@@ -1,0 +1,179 @@
+/// Pure archive core: byte-level ZIP operations over `pkg/zip` plus the
+/// entry-path safety policy shared by the CLI and the desktop app.
+///
+/// This layer never touches the filesystem (`needs` nothing), which keeps it
+/// usable from tests with in-memory bytes and from the UI thread. All limits
+/// come from `zip.Options.default()` (256 MiB archive, 64 MiB per entry,
+/// 128 MiB aggregate inflated, 16,384 entries) — see docs/RESEARCH.md for
+/// why streaming is deferred past the v0.0.1 proof of concept.
+namespace bloodzip.core
+
+/// One file to place into a new archive.
+pub struct ZipEntry {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+/// Listing metadata for one archive entry.
+pub struct Info {
+    pub path: str
+    pub size: u64
+    pub compressed_size: u64
+}
+
+/// Build a complete ZIP archive in memory from `items`, in order.
+///
+/// `deflated: true` uses raw DEFLATE (method 8); `false` stores entries
+/// uncompressed (method 0). Duplicate names replace earlier entries
+/// (`zip.Archive.put` semantics).
+pub fn archive_bytes(move items: Vec<ZipEntry>, deflated: bool) -> Vec<u8> fails { zip.Error } {
+    let arc = zip.Archive.new()
+    for item in move items {
+        let method: zip.Method = if deflated { zip.Method.Deflated } else { zip.Method.Stored }
+        arc.put(item.name, item.data.view_of(), method)?
+    }
+    zip.Archive.to_bytes(arc)
+}
+
+/// Parse `data` as a ZIP archive and return listing metadata in
+/// central-directory order. Payloads are not inflated here.
+pub fn list_infos(data: [u8]) -> Vec<Info> fails { zip.Error } {
+    let arc = zip.Archive.from_bytes_with(data, zip.Options.default())?
+    let entries: [zip.Entry] = arc.entries()
+    let out: Vec<Info> = Vec.with_capacity<Info>(entries.len())
+    for i in 0..entries.len() {
+        let e: zip.Entry = entries[i].clone()
+        out.push(Info { path: e.path, size: e.uncompressed_size, compressed_size: e.raw_compressed.len() })
+    }
+    out
+}
+
+/// Return the verified (size + CRC-32 checked) bytes of the entry at `index`.
+pub fn entry_bytes_at(data: [u8], index: u64) -> Vec<u8> fails { zip.Error } {
+    let arc = zip.Archive.from_bytes_with(data, zip.Options.default())?
+    arc.bytes_at(index, zip.Options.default())?
+}
+
+/// Return the verified bytes of the entry named exactly `name`.
+pub fn entry_bytes(data: [u8], name: str) -> Vec<u8> fails { zip.Error } {
+    let arc = zip.Archive.from_bytes_with(data, zip.Options.default())?
+    arc.bytes(name, zip.Options.default())?
+}
+
+/// Verify the whole archive: parse it, then inflate and CRC-check every
+/// entry. Returns the entry count.
+pub fn check_archive(data: [u8]) -> u64 fails { zip.Error } {
+    let arc = zip.Archive.from_bytes_with(data, zip.Options.default())?
+    let count: u64 = arc.entries().len()
+    for i in 0..count {
+        let _ = arc.bytes_at(i, zip.Options.default())?
+    }
+    count
+}
+
+/// Aggregate inspection of one archive's listing (Archive Health +
+/// Archive Insights). This is structural inspection only — it is not
+/// antivirus or malware detection.
+pub struct Health {
+    pub file_count: u64
+    pub dir_count: u64
+    pub total_size: u64
+    pub compressed_size: u64
+    pub unsafe_count: u64
+    pub risky_ratio_count: u64
+    pub largest_path: str
+    pub largest_size: u64
+}
+
+/// Inspect listing metadata: counts, totals, unsafe entry names,
+/// entries compressing beyond a 100:1 ratio (minimum 1 KiB to count),
+/// and the largest entry. Empty strings/counts on an empty archive.
+pub fn health_report(infos: [Info]) -> Health {
+    let h: Health = Health {
+        file_count: 0u64
+        dir_count: 0u64
+        total_size: 0u64
+        compressed_size: 0u64
+        unsafe_count: 0u64
+        risky_ratio_count: 0u64
+        largest_path: ""
+        largest_size: 0u64
+    }
+    for info in infos {
+        h.total_size += info.size
+        h.compressed_size += info.compressed_size
+        if !is_safe_entry_path(info.path) {
+            h.unsafe_count += 1u64
+        }
+        if is_dir_entry(info.path) {
+            h.dir_count += 1u64
+        } else {
+            h.file_count += 1u64
+            if info.size >= 1024u64 && info.compressed_size * 100u64 < info.size {
+                h.risky_ratio_count += 1u64
+            }
+            if info.size > h.largest_size {
+                h.largest_size = info.size
+                h.largest_path = info.path.clone()
+            }
+        }
+    }
+    h
+}
+
+/// The single top-level folder every entry lives under (e.g. `"docs"`
+/// for an archive rooted at `docs/…`), or `""` when entries span
+/// multiple roots or sit at the archive top level. Used by Smart
+/// Extract to avoid `dest/docs/docs/…` nesting.
+pub fn single_root(infos: [Info]) -> str {
+    if infos.is_empty() { return "" }
+    let first: str = infos[0].path.clone()
+    let cut: u64 = first.find("/") ?? first.len()
+    if cut >= first.len() { return "" }
+    let root: str = first[0..cut].clone()
+    if root.is_empty() { return "" }
+    let deep: bool = false
+    for info in infos {
+        let seg_end: u64 = info.path.find("/") ?? info.path.len()
+        if seg_end != cut || info.path[0..seg_end] != root {
+            return ""
+        }
+        if info.path.contains("/") { deep = true }
+    }
+    if deep { root } else { "" }
+}
+
+/// Compression ratio as whole percent saved (0 when nothing to save).
+pub fn saved_percent(h: Health) -> u64 {
+    if h.total_size == 0u64 || h.compressed_size >= h.total_size { return 0u64 }
+    (h.total_size - h.compressed_size) * 100u64 / h.total_size
+}
+
+/// Whether `path` ends with `/` (a directory entry).
+pub fn is_dir_entry(path: str) -> bool { path.ends_with("/") }
+
+/// ZIP-Slip guard: is an archive entry name safe to extract under a
+/// destination directory?
+///
+/// Rejects empty names, absolute names, backslashes, drive-letter colons,
+/// `.`/`..` segments, and empty interior segments. A single trailing empty
+/// segment (directory entries such as `docs/`) is allowed. This is a purely
+/// lexical check; the services layer additionally refuses to overwrite
+/// existing files and never follows symlinks while walking input trees.
+pub fn is_safe_entry_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    if path.starts_with("/") || path.starts_with("\\") { return false }
+    if path.contains("\\") || path.contains(":") { return false }
+    let segs: Vec<str> = path.split("/")
+    if segs.len() == 0u64 { return false }
+    for i in 0..segs.len() {
+        let seg: str = segs[i]
+        let last: bool = i + 1u64 == segs.len()
+        if seg.is_empty() {
+            if !last { return false }
+        } else if seg == "." || seg == ".." {
+            return false
+        }
+    }
+    true
+}

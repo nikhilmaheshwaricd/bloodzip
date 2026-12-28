@@ -1,0 +1,111 @@
+/// Tests for the pure core layer (`bloodzip.core`): round trips stay
+/// in-memory and need no services.
+namespace bloodzip.core
+
+fn sample_archive(deflated: bool) -> Vec<u8> fails { zip.Error } {
+    let items: Vec<ZipEntry> = [
+        ZipEntry { name: "hello.txt", data: std.bytes.of_str("hello bloodzip\n") }
+        ZipEntry { name: "docs/notes.md", data: std.bytes.of_str("# Notes\nunicode: café — ok\n") }
+        ZipEntry { name: "empty.bin", data: Vec.new<u8>() }
+    ]
+    archive_bytes(items, deflated)?
+}
+
+test "deflated round trip preserves names sizes and bytes" {
+    let data: Vec<u8> = sample_archive(true)?
+    let infos: Vec<Info> = list_infos(data.view_of())?
+    assert infos.len() == 3u64
+    assert infos[0].path == "hello.txt"
+    assert infos[0].size == 15u64
+    assert infos[1].path == "docs/notes.md"
+    assert infos[2].size == 0u64
+    assert entry_bytes(data.view_of(), "hello.txt")?.view_of() == std.bytes.of_str("hello bloodzip\n").view_of()
+    assert entry_bytes(data.view_of(), "docs/notes.md")?.view_of() == std.bytes.of_str("# Notes\nunicode: café — ok\n").view_of()
+    assert check_archive(data.view_of())? == 3u64
+}
+
+test "stored round trip preserves bytes" {
+    let data: Vec<u8> = sample_archive(false)?
+    assert entry_bytes(data.view_of(), "empty.bin")?.len() == 0u64
+    assert check_archive(data.view_of())? == 3u64
+}
+
+test "entry_bytes_at matches entry_bytes" {
+    let data: Vec<u8> = sample_archive(true)?
+    assert entry_bytes_at(data.view_of(), 1u64)?.view_of() == entry_bytes(data.view_of(), "docs/notes.md")?.view_of()
+}
+
+test "corrupt archive is refused" {
+    let junk: Vec<u8> = std.bytes.of_str("this is not a zip archive at all")
+    assert (try list_infos(junk.view_of())).is_err()
+    assert (try check_archive(junk.view_of())).is_err()
+}
+
+test "missing entry is refused" {
+    let data: Vec<u8> = sample_archive(true)?
+    assert (try entry_bytes(data.view_of(), "nope.txt")).is_err()
+}
+
+test "safe entry paths" {
+    assert is_safe_entry_path("hello.txt")
+    assert is_safe_entry_path("docs/notes.md")
+    assert is_safe_entry_path("docs/")
+    assert is_safe_entry_path("a b/c d.txt")
+    assert is_safe_entry_path("café.txt")
+}
+
+test "unsafe entry paths are refused" {
+    assert !is_safe_entry_path("")
+    assert !is_safe_entry_path("/etc/passwd")
+    assert !is_safe_entry_path("../evil.txt")
+    assert !is_safe_entry_path("docs/../../evil.txt")
+    assert !is_safe_entry_path("docs/../evil.txt")
+    assert !is_safe_entry_path("docs\\evil.txt")
+    assert !is_safe_entry_path("C:evil.txt")
+    assert !is_safe_entry_path("./evil.txt")
+    assert !is_safe_entry_path("docs//notes.md")
+}
+
+test "health report aggregates counts ratios and unsafe names" {
+    let infos: Vec<Info> = [
+        Info { path: "big.txt", size: 100000u64, compressed_size: 100u64 }
+        Info { path: "small.txt", size: 10u64, compressed_size: 12u64 }
+        Info { path: "../evil.txt", size: 5u64, compressed_size: 5u64 }
+        Info { path: "docs/", size: 0u64, compressed_size: 0u64 }
+    ]
+    let h: Health = health_report(infos.view_of())
+    assert h.file_count == 3u64
+    assert h.dir_count == 1u64
+    assert h.unsafe_count == 1u64
+    assert h.risky_ratio_count == 1u64
+    assert h.total_size == 100015u64
+    assert h.largest_path == "big.txt"
+    assert h.largest_size == 100000u64
+    assert saved_percent(h) == 99u64
+}
+
+test "single_root detects one shared top folder" {
+    let rooted: Vec<Info> = [
+        Info { path: "docs/", size: 0u64, compressed_size: 0u64 }
+        Info { path: "docs/a.txt", size: 1u64, compressed_size: 1u64 }
+        Info { path: "docs/sub/b.txt", size: 1u64, compressed_size: 1u64 }
+    ]
+    assert single_root(rooted.view_of()) == "docs"
+    let flat: Vec<Info> = [
+        Info { path: "a.txt", size: 1u64, compressed_size: 1u64 }
+        Info { path: "b.txt", size: 1u64, compressed_size: 1u64 }
+    ]
+    assert single_root(flat.view_of()) == ""
+    let mixed: Vec<Info> = [
+        Info { path: "docs/a.txt", size: 1u64, compressed_size: 1u64 }
+        Info { path: "top.txt", size: 1u64, compressed_size: 1u64 }
+    ]
+    assert single_root(mixed.view_of()) == ""
+    let empty: Vec<Info> = []
+    assert single_root(empty.view_of()) == ""
+}
+
+test "directory entry detection" {
+    assert is_dir_entry("docs/")
+    assert !is_dir_entry("docs/readme.md")
+}

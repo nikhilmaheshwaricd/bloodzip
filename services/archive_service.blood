@@ -1,0 +1,236 @@
+/// Filesystem-facing archive operations shared by the CLI and the
+/// desktop app. Everything here treats archive contents as untrusted:
+///
+/// - every entry name is validated with `bloodzip.core.is_safe_entry_path` before
+///   anything is written, and validation of the whole archive happens
+///   before the first write;
+/// - existing files are never touched unless the caller explicitly
+///   picks `Overwrite` (or `Skip` for extraction); the default policy
+///   is `Refuse`, which fails before any write;
+/// - symlinks found while walking an input tree are skipped, never
+///   followed (`NotRegular` only for the top-level input itself);
+/// - ZIP entry size/count limits are enforced by `pkg/zip` defaults
+///   (see `core`).
+///
+/// Known limitation: files are read and written whole (in memory).
+namespace bloodzip.services
+
+/// Failures raised by this layer on top of I/O and ZIP errors.
+@derive(Eq, Show)
+pub enum Error {
+    UnsafePath { path: str }
+    AlreadyExists { path: str }
+    NotRegular { path: str }
+    MissingEntry { path: str }
+    DuplicateName { path: str }
+}
+
+/// What to do when an extraction/compression target already exists.
+@derive(Eq, Show, Copy)
+pub enum Overwrite {
+    /// Fail before writing anything (default).
+    Refuse
+    /// Replace existing files.
+    Overwrite
+    /// Leave existing files in place; extract the rest.
+    Skip
+}
+
+/// One input file discovered on disk, with its archive name.
+pub struct InputFile {
+    pub arc_name: str
+    pub fs_path: str
+}
+
+/// Last `/`-separated segment of `path` (the whole string when there is no `/`).
+pub fn base_name(path: str) -> str {
+    let segs: Vec<str> = path.split("/")
+    if segs.len() == 0u64 { return path.clone() }
+    let last: str = segs[segs.len() - 1u64]
+    if last.is_empty() && segs.len() > 1u64 {
+        return segs[segs.len() - 2u64].clone()
+    }
+    last.clone()
+}
+
+fn walk(dir: str, prefix: str, mut acc: Vec<InputFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        match entry.kind {
+            std.sys.FileKind.Dir => {
+                let child_prefix: str = "$prefix${entry.name}/"
+                walk(std.path.join(dir, entry.name), child_prefix, mut acc)?
+            }
+            std.sys.FileKind.File => {
+                acc.push(InputFile {
+                    arc_name: "$prefix${entry.name}",
+                    fs_path: std.path.join(dir, entry.name),
+                })
+            }
+            std.sys.FileKind.Symlink => {}
+            std.sys.FileKind.Other => {}
+        }
+    }
+}
+
+/// Collect the regular files for `root`: the file itself, or every regular
+/// file under the directory tree (symlinks skipped, never followed).
+/// Archive names are relative to `root` for directories.
+pub fn collect_input(root: str) -> Vec<InputFile> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let st: std.sys.Stat = std.sys.Fs.lstat(root)?
+    match st.kind {
+        std.sys.FileKind.File => {
+            let one: Vec<InputFile> = [InputFile { arc_name: base_name(root), fs_path: root.clone() }]
+            one
+        }
+        std.sys.FileKind.Dir => {
+            let acc: Vec<InputFile> = Vec.new<InputFile>()
+            walk(root, "", mut acc)?
+            acc
+        }
+        std.sys.FileKind.Symlink => fail Error.NotRegular { path: root.clone() },
+        std.sys.FileKind.Other => fail Error.NotRegular { path: root.clone() },
+    }
+}
+
+/// Options for `compress_paths`.
+@derive(Eq, Show, Copy)
+pub struct CompressOptions {
+    pub deflated: bool = true
+    pub allow_overwrite: bool = false
+}
+
+/// Compress every root in `roots` (files keep their base name;
+/// directories contribute their contents at the archive root, or a
+/// single directory entry when empty) into a ZIP at `out_path`.
+/// Duplicate archive names fail with `DuplicateName` before writing.
+/// Returns the archive size in bytes.
+pub fn compress_paths(roots: [str], out_path: str, options: CompressOptions) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error, Error } {
+    if !options.allow_overwrite && std.sys.Fs.exists(out_path)? {
+        fail Error.AlreadyExists { path: out_path.clone() }
+    }
+    let items: Vec<bloodzip.core.ZipEntry> = Vec.new<bloodzip.core.ZipEntry>()
+    let seen: Vec<str> = Vec.new<str>()
+    for root in roots {
+        let inputs: Vec<InputFile> = collect_input(root)?
+        if inputs.is_empty() {
+            let arc_name: str = "${base_name(root)}/"
+            if seen.contains(arc_name.clone()) {
+                fail Error.DuplicateName { path: arc_name }
+            }
+            seen.push(arc_name.clone())
+            items.push(bloodzip.core.ZipEntry { name: arc_name, data: Vec.new<u8>() })
+        }
+        for input in inputs {
+            if seen.contains(input.arc_name.clone()) {
+                fail Error.DuplicateName { path: input.arc_name.clone() }
+            }
+            seen.push(input.arc_name.clone())
+            let data: Vec<u8> = std.sys.Fs.read(input.fs_path)?
+            items.push(bloodzip.core.ZipEntry { name: input.arc_name.clone(), data })
+        }
+    }
+    let bytes: Vec<u8> = bloodzip.core.archive_bytes(move items, options.deflated)?
+    let size: u64 = bytes.len()
+    std.sys.Fs.write(out_path, bytes)?
+    size
+}
+
+/// List the entries of the archive at `arc_path`.
+pub fn list_archive(arc_path: str) -> Vec<bloodzip.core.Info> needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let data: Vec<u8> = std.sys.Fs.read(arc_path)?
+    bloodzip.core.list_infos(data.view_of())?
+}
+
+/// Verify the archive at `arc_path` (parse + inflate + CRC every entry).
+/// Returns the entry count.
+pub fn test_archive(arc_path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let data: Vec<u8> = std.sys.Fs.read(arc_path)?
+    bloodzip.core.check_archive(data.view_of())?
+}
+
+/// Extract with `policy`, optionally stripping `strip` (a `root/`
+/// prefix) from entry names — the Smart Extract path. All other
+/// validation is identical to `extract_archive_policy`.
+pub fn extract_archive_stripped(arc_path: str, dest: str, strip: str, policy: Overwrite) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error, Error } {
+    extract_internal(arc_path, dest, policy, strip)?
+}
+
+pub fn extract_archive_policy(arc_path: str, dest: str, policy: Overwrite) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error, Error } {
+    extract_internal(arc_path, dest, policy, "")?
+}
+
+fn extract_internal(arc_path: str, dest: str, policy: Overwrite, strip: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error, Error } {
+    let data: Vec<u8> = std.sys.Fs.read(arc_path)?
+    let infos: Vec<bloodzip.core.Info> = bloodzip.core.list_infos(data.view_of())?
+    for info in infos.view_of() {
+        if !bloodzip.core.is_safe_entry_path(info.path) {
+            fail Error.UnsafePath { path: info.path.clone() }
+        }
+        if policy is .Refuse && !bloodzip.core.is_dir_entry(info.path) {
+            let target: str = std.path.join(dest, info.path)
+            if std.sys.Fs.exists(target)? {
+                fail Error.AlreadyExists { path: target }
+            }
+        }
+    }
+    std.sys.Fs.make_dir_all(dest)?
+    let count: u64 = 0u64
+    for i in 0..infos.len() {
+        let info: bloodzip.core.Info = infos[i].clone()
+        let rel: str = if !strip.is_empty() && info.path.starts_with(strip) { info.path[strip.len()..info.path.len()].clone() } else { info.path.clone() }
+        if rel.is_empty() { continue }
+        let target: str = std.path.join(dest, rel)
+        if bloodzip.core.is_dir_entry(info.path) {
+            std.sys.Fs.make_dir_all(target)?
+            count += 1u64
+        } else if policy is .Skip && std.sys.Fs.exists(target)? {
+            continue
+        } else {
+            let parent: str = try { std.path.parent(target)? } catch { std.NotFound { .. } => dest }
+            std.sys.Fs.make_dir_all(parent)?
+            let bytes: Vec<u8> = bloodzip.core.entry_bytes_at(data.view_of(), i)?
+            std.sys.Fs.write(target, bytes)?
+            count += 1u64
+        }
+    }
+    count
+}
+
+
+/// Extract the single entry named `name` from the archive at `arc_path`
+/// under `dest` with `policy` for a pre-existing target. Fails with
+/// `MissingEntry` when no entry matches, `AlreadyExists` under
+/// `Refuse`; `Skip` leaves an existing file untouched.
+pub fn extract_entry_policy(arc_path: str, dest: str, name: str, policy: Overwrite) -> () needs { std.sys.Fs } fails { std.sys.IoError, zip.Error, Error } {
+    let data: Vec<u8> = std.sys.Fs.read(arc_path)?
+    let infos: Vec<bloodzip.core.Info> = bloodzip.core.list_infos(data.view_of())?
+    let found: bool = false
+    for info in infos.view_of() {
+        if info.path == name {
+            found = true
+        }
+    }
+    if !found {
+        fail Error.MissingEntry { path: name.clone() }
+    }
+    if !bloodzip.core.is_safe_entry_path(name) {
+        fail Error.UnsafePath { path: name.clone() }
+    }
+    let target: str = std.path.join(dest, name)
+    if bloodzip.core.is_dir_entry(name) {
+        std.sys.Fs.make_dir_all(target)?
+        return
+    }
+    if std.sys.Fs.exists(target)? {
+        match policy {
+            .Refuse => fail Error.AlreadyExists { path: target },
+            .Skip => return,
+            .Overwrite => {}
+        }
+    }
+    let parent: str = try { std.path.parent(target)? } catch { std.NotFound { .. } => dest }
+    std.sys.Fs.make_dir_all(parent)?
+    let bytes: Vec<u8> = bloodzip.core.entry_bytes(data.view_of(), name)?
+    std.sys.Fs.write(target, bytes)?
+}
+

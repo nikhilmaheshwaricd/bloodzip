@@ -1,0 +1,244 @@
+/// Tests for the filesystem service layer against an in-memory `MemFs`.
+/// No personal files are touched.
+namespace bloodzip.services
+
+test "compress a file then extract it back byte-identical" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("hello.txt", "hello bloodzip\n")?
+        let size: u64 = compress_paths(["hello.txt"], "hello.zip", CompressOptions {})?
+        assert size > 0u64
+        assert std.sys.Fs.exists("hello.zip")?
+        let infos: Vec<bloodzip.core.Info> = list_archive("hello.zip")?
+        assert infos.len() == 1u64
+        assert infos[0].path == "hello.txt"
+        assert test_archive("hello.zip")? == 1u64
+
+        let count: u64 = extract_archive_policy("hello.zip", "out", .Refuse)?
+        assert count == 1u64
+        let back: Vec<u8> = std.sys.Fs.read("out/hello.txt")?
+        assert back.view_of() == std.bytes.of_str("hello bloodzip\n").view_of()
+    }
+}
+
+test "compress a directory tree and extract it back" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("docs/sub")?
+        std.sys.write_text("docs/a.txt", "alpha\n")?
+        std.sys.write_text("docs/sub/b.txt", "beta\n")?
+        compress_paths(["docs"], "docs.zip", CompressOptions {})?
+
+        let infos: Vec<bloodzip.core.Info> = list_archive("docs.zip")?
+        assert infos.len() == 2u64
+
+        extract_archive_policy("docs.zip", "restored", .Refuse)?
+        let a: Vec<u8> = std.sys.Fs.read("restored/a.txt")?
+        let b: Vec<u8> = std.sys.Fs.read("restored/sub/b.txt")?
+        assert a.view_of() == std.bytes.of_str("alpha\n").view_of()
+        assert b.view_of() == std.bytes.of_str("beta\n").view_of()
+    }
+}
+
+test "empty directory compresses to a directory entry" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("emptydir")?
+        compress_paths(["emptydir"], "empty.zip", CompressOptions {})?
+        let infos: Vec<bloodzip.core.Info> = list_archive("empty.zip")?
+        assert infos.len() == 1u64
+        assert infos[0].path == "emptydir/"
+        extract_archive_policy("empty.zip", "out", .Refuse)?
+        assert std.sys.Fs.exists("out/emptydir")?
+    }
+}
+
+test "compression refuses to overwrite an existing archive" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "data\n")?
+        compress_paths(["a.txt"], "a.zip", CompressOptions {})?
+        let refused: bool = try { compress_paths(["a.txt"], "a.zip", CompressOptions {})?; false } catch {
+            Error.AlreadyExists { .. } => true
+            _ => ?
+        }
+        assert refused
+    }
+}
+
+test "extraction refuses to overwrite an existing file" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "original\n")?
+        compress_paths(["a.txt"], "a.zip", CompressOptions {})?
+        std.sys.Fs.make_dir_all("out")?
+        std.sys.write_text("out/a.txt", "keep me\n")?
+        let refused: bool = try { extract_archive_policy("a.zip", "out", .Refuse)?; false } catch {
+            Error.AlreadyExists { .. } => true
+            _ => ?
+        }
+        assert refused
+        let kept: Vec<u8> = std.sys.Fs.read("out/a.txt")?
+        assert kept.view_of() == std.bytes.of_str("keep me\n").view_of()
+    }
+}
+
+test "zip-slip entries are refused before anything is written" {
+    provide { std.sys.MemFs } {
+        let items: Vec<bloodzip.core.ZipEntry> = [
+            bloodzip.core.ZipEntry { name: "../evil.txt", data: std.bytes.of_str("pwned\n") }
+        ]
+        let bytes: Vec<u8> = bloodzip.core.archive_bytes(items, true)?
+        std.sys.Fs.write("evil.zip", bytes)?
+        let refused: bool = try { extract_archive_policy("evil.zip", "out", .Refuse)?; false } catch {
+            Error.UnsafePath { .. } => true
+            _ => ?
+        }
+        assert refused
+        assert !std.sys.Fs.exists("evil.txt")?
+        assert !std.sys.Fs.exists("out")?
+    }
+}
+
+test "absolute entry names are refused" {
+    provide { std.sys.MemFs } {
+        let items: Vec<bloodzip.core.ZipEntry> = [
+            bloodzip.core.ZipEntry { name: "/tmp/evil.txt", data: std.bytes.of_str("pwned\n") }
+        ]
+        let bytes: Vec<u8> = bloodzip.core.archive_bytes(items, true)?
+        std.sys.Fs.write("abs.zip", bytes)?
+        let refused: bool = try { extract_archive_policy("abs.zip", "out", .Refuse)?; false } catch {
+            Error.UnsafePath { .. } => true
+            _ => ?
+        }
+        assert refused
+        assert !std.sys.Fs.exists("out")?
+    }
+}
+
+test "selective extraction writes only the named entry" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("docs")?
+        std.sys.write_text("docs/a.txt", "alpha\n")?
+        std.sys.write_text("docs/b.txt", "beta\n")?
+        compress_paths(["docs"], "docs.zip", CompressOptions {})?
+
+        extract_entry_policy("docs.zip", "out", "b.txt", .Refuse)?
+        let b: Vec<u8> = std.sys.Fs.read("out/b.txt")?
+        assert b.view_of() == std.bytes.of_str("beta\n").view_of()
+        assert !std.sys.Fs.exists("out/a.txt")?
+
+        let refused: bool = try { extract_entry_policy("docs.zip", "out", "missing.txt", .Refuse)?; false } catch {
+            Error.MissingEntry { .. } => true
+            _ => ?
+        }
+        assert refused
+    }
+}
+
+test "compress multiple inputs then extract them back" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("one.txt", "one\n")?
+        std.sys.Fs.make_dir_all("dir/sub")?
+        std.sys.write_text("dir/two.txt", "two\n")?
+        std.sys.write_text("dir/sub/three.txt", "three\n")?
+        let roots: Vec<str> = ["one.txt", "dir"]
+        compress_paths(roots.view_of(), "multi.zip", CompressOptions {})?
+        let infos: Vec<bloodzip.core.Info> = list_archive("multi.zip")?
+        assert infos.len() == 3u64
+        extract_archive_policy("multi.zip", "out", .Refuse)?
+        assert std.sys.Fs.read("out/one.txt")?.view_of() == std.bytes.of_str("one\n").view_of()
+        assert std.sys.Fs.read("out/two.txt")?.view_of() == std.bytes.of_str("two\n").view_of()
+        assert std.sys.Fs.read("out/sub/three.txt")?.view_of() == std.bytes.of_str("three\n").view_of()
+    }
+}
+
+test "duplicate archive names from inputs are refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("a")?
+        std.sys.Fs.make_dir_all("b")?
+        std.sys.write_text("a/same.txt", "a\n")?
+        std.sys.write_text("b/same.txt", "b\n")?
+        let roots: Vec<str> = ["a/same.txt", "b/same.txt"]
+        let refused: bool = try { compress_paths(roots.view_of(), "dup.zip", CompressOptions {})?; false } catch {
+            Error.DuplicateName { .. } => true
+            _ => ?
+        }
+        assert refused
+        assert !std.sys.Fs.exists("dup.zip")?
+    }
+}
+
+test "compress with overwrite replaces the archive" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "first\n")?
+        compress_paths(["a.txt"], "a.zip", CompressOptions {})?
+        std.sys.write_text("a.txt", "second\n")?
+        compress_paths(["a.txt"], "a.zip", CompressOptions { allow_overwrite: true })?
+        extract_archive_policy("a.zip", "out", .Refuse)?
+        assert std.sys.Fs.read("out/a.txt")?.view_of() == std.bytes.of_str("second\n").view_of()
+    }
+}
+
+test "extract overwrite policy replaces and skip preserves" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/a.txt", "new a\n")?
+        std.sys.write_text("src/b.txt", "new b\n")?
+        compress_paths(["src"], "src.zip", CompressOptions {})?
+        std.sys.Fs.make_dir_all("out")?
+        std.sys.write_text("out/a.txt", "old a\n")?
+
+        extract_archive_policy("src.zip", "out", .Skip)?
+        assert std.sys.Fs.read("out/a.txt")?.view_of() == std.bytes.of_str("old a\n").view_of()
+        assert std.sys.Fs.read("out/b.txt")?.view_of() == std.bytes.of_str("new b\n").view_of()
+
+        extract_archive_policy("src.zip", "out", .Overwrite)?
+        assert std.sys.Fs.read("out/a.txt")?.view_of() == std.bytes.of_str("new a\n").view_of()
+    }
+}
+
+test "smart extract strips the single root folder" {
+    provide { std.sys.MemFs } {
+        let items: Vec<bloodzip.core.ZipEntry> = [
+            bloodzip.core.ZipEntry { name: "docs/", data: Vec.new<u8>() }
+            bloodzip.core.ZipEntry { name: "docs/a.txt", data: std.bytes.of_str("alpha\n") }
+            bloodzip.core.ZipEntry { name: "docs/sub/b.txt", data: std.bytes.of_str("beta\n") }
+        ]
+        std.sys.Fs.write("docs.zip", bloodzip.core.archive_bytes(items, true)?)?
+        // User picked ".../docs" as destination: strip "docs/" so files
+        // land directly in it instead of docs/docs/…
+        extract_archive_stripped("docs.zip", "docs", "docs/", .Refuse)?
+        assert std.sys.Fs.read("docs/a.txt")?.view_of() == std.bytes.of_str("alpha\n").view_of()
+        assert std.sys.Fs.read("docs/sub/b.txt")?.view_of() == std.bytes.of_str("beta\n").view_of()
+        assert !std.sys.Fs.exists("docs/docs")?
+    }
+}
+
+test "unicode filenames round trip" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("café-日本.txt", "unicode name\n")?
+        compress_paths(["café-日本.txt"], "u.zip", CompressOptions {})?
+        let infos: Vec<bloodzip.core.Info> = list_archive("u.zip")?
+        assert infos.len() == 1u64
+        assert infos[0].path == "café-日本.txt"
+        extract_archive_policy("u.zip", "out", .Refuse)?
+        assert std.sys.Fs.read("out/café-日本.txt")?.view_of() == std.bytes.of_str("unicode name\n").view_of()
+    }
+}
+
+test "missing input surfaces an I/O error" {
+    provide { std.sys.MemFs } {
+        let refused_list: bool = try { list_archive("missing.zip")?; false } catch {
+            std.sys.IoError { .. } => true
+            _ => ?
+        }
+        assert refused_list
+        let refused_compress: bool = try { compress_paths(["missing.txt"], "missing.zip", CompressOptions {})?; false } catch {
+            std.sys.IoError { .. } => true
+            _ => ?
+        }
+        assert refused_compress
+    }
+}
+
+test "base_name extracts the last segment" {
+    assert base_name("a/b/c.txt") == "c.txt"
+    assert base_name("c.txt") == "c.txt"
+    assert base_name("docs/") == "docs"
+}

@@ -1,0 +1,216 @@
+/// BloodZip command-line interface (`bloodzip`).
+///
+/// Commands: compress, extract, list, test, info (see HELP). Every command
+/// goes through `bloodzip.services`, the same engine the desktop app uses.
+///
+/// Exit codes: 0 success · 1 usage error, I/O error, or refused overwrite ·
+/// 2 invalid/unsupported archive or unsafe entry name.
+namespace bloodzip
+
+pub const VERSION: str = "0.1.0" // x-release-please-version
+
+const HELP: str = std.text.join([
+    "BloodZip $VERSION — Your files. Your machine. No bloat.",
+    "",
+    "USAGE",
+    "  bloodzip compress <file-or-dir>... [-o archive.zip] [-f]",
+    "  bloodzip extract <archive.zip> [-o dir] [--entry name] [-f | --skip-existing]",
+    "  bloodzip list <archive.zip>",
+    "  bloodzip test <archive.zip>",
+    "  bloodzip info <archive.zip>",
+    "  bloodzip --help",
+    "  bloodzip --version",
+    "",
+    "NOTES",
+    "  Extraction refuses unsafe entry names and, by default, existing",
+    "  files. Use -f to overwrite or --skip-existing to keep them.",
+    "  Archives over 256 MiB, or with entries over 64 MiB, are refused.",
+], "\n")
+
+fn flag_value(args: [str], flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+fn cmd_compress(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, zip.Error, services.Error } {
+    let inputs: Vec<str> = Vec.new<str>()
+    let out: Option<str> = .None
+    let force: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "-o" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodzip compress: -o needs a value (try --help)")
+                return 1u8
+            }
+            out = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "-f" || arg == "--force" {
+            force = true
+            i += 1u64
+        } else if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("bloodzip compress: unknown option: $arg (try --help)")
+            return 1u8
+        } else {
+            inputs.push(arg.clone())
+            i += 1u64
+        }
+    }
+    if inputs.is_empty() {
+        std.sys.Stdio.eprintln("bloodzip compress: missing input path (try --help)")
+        return 1u8
+    }
+    let out_path: str = match out {
+        .Some { value } => value,
+        .None => {
+            if inputs.len() == 1u64 { "${services.base_name(inputs[0])}.zip" } else { "archive.zip" }
+        }
+    }
+    let size: u64 = services.compress_paths(inputs.view_of(), out_path, services.CompressOptions { allow_overwrite: force })?
+    std.sys.Stdio.write_out("compressed ${inputs.len()} input(s) -> $out_path ($size bytes)\n")?
+    0u8
+}
+
+fn cmd_extract(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, zip.Error, services.Error } {
+    let archive: Option<str> = .None
+    let dest: str = "."
+    let entry: Option<str> = .None
+    let policy: services.Overwrite = .Refuse
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "-o" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodzip extract: -o needs a value (try --help)")
+                return 1u8
+            }
+            dest = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--entry" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodzip extract: --entry needs a value (try --help)")
+                return 1u8
+            }
+            entry = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "-f" || arg == "--force" {
+            policy = .Overwrite
+            i += 1u64
+        } else if arg == "--skip-existing" {
+            policy = .Skip
+            i += 1u64
+        } else if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("bloodzip extract: unknown option: $arg (try --help)")
+            return 1u8
+        } else if archive is .Some(_) {
+            std.sys.Stdio.eprintln("bloodzip extract: unexpected argument: $arg (try --help)")
+            return 1u8
+        } else {
+            archive = .Some(arg.clone())
+            i += 1u64
+        }
+    }
+    let archive_path: str = match archive {
+        .Some { value } => value,
+        .None => {
+            std.sys.Stdio.eprintln("bloodzip extract: missing archive path (try --help)")
+            return 1u8
+        }
+    }
+    match entry {
+        .Some { value: name } => {
+            services.extract_entry_policy(archive_path, dest, name, policy)?
+            std.sys.Stdio.write_out("extracted $name from $archive_path to $dest\n")?
+        }
+        .None => {
+            let count: u64 = services.extract_archive_policy(archive_path, dest, policy)?
+            std.sys.Stdio.write_out("extracted $count entries from $archive_path to $dest\n")?
+        }
+    }
+    0u8
+}
+
+fn cmd_list(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("bloodzip list: missing archive path (try --help)")
+        return 1u8
+    }
+    let infos: Vec<core.Info> = services.list_archive(args[1].clone())?
+    let out: str = ""
+    for info in infos.view_of() {
+        out.push("${info.path}  ${info.size} bytes (compressed ${info.compressed_size})\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    0u8
+}
+
+fn cmd_test(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("bloodzip test: missing archive path (try --help)")
+        return 1u8
+    }
+    let count: u64 = services.test_archive(args[1].clone())?
+    std.sys.Stdio.write_out("ok: $count entries verified\n")?
+    0u8
+}
+
+fn cmd_info(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("bloodzip info: missing archive path (try --help)")
+        return 1u8
+    }
+    let infos: Vec<core.Info> = services.list_archive(args[1].clone())?
+    let total: u64 = 0u64
+    let compressed: u64 = 0u64
+    for info in infos.view_of() {
+        total += info.size
+        compressed += info.compressed_size
+    }
+    std.sys.Stdio.write_out("entries: ${infos.len()}\nuncompressed: $total bytes\ncompressed payload: $compressed bytes\n")?
+    0u8
+}
+
+fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, zip.Error, services.Error } {
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln(HELP)
+        return 1u8
+    }
+    match args[0] {
+        "compress" => cmd_compress(args)?,
+        "extract" => cmd_extract(args)?,
+        "list" => cmd_list(args)?,
+        "test" => cmd_test(args)?,
+        "info" => cmd_info(args)?,
+        "--help" | "-h" | "help" => {
+            std.sys.Stdio.write_out(HELP)?
+            std.sys.Stdio.write_out("\n")?
+            0u8
+        }
+        "--version" | "-V" | "version" => {
+            std.sys.Stdio.write_out("bloodzip $VERSION\n")?
+            0u8
+        }
+        other => {
+            std.sys.Stdio.eprintln("bloodzip: unknown command: $other (try --help)")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    try { let code: u8 = run_cli(args.view_of())?; code } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bloodzip: $path: $kind"); 1 }
+        services.Error.UnsafePath { path } => { std.sys.Stdio.eprintln("bloodzip: unsafe archive entry: $path"); 2 }
+        services.Error.AlreadyExists { path } => { std.sys.Stdio.eprintln("bloodzip: refusing to overwrite: $path"); 1 }
+        services.Error.NotRegular { path } => { std.sys.Stdio.eprintln("bloodzip: not a regular file or directory: $path"); 1 }
+        services.Error.MissingEntry { path } => { std.sys.Stdio.eprintln("bloodzip: no such entry in archive: $path"); 2 }
+        services.Error.DuplicateName { path } => { std.sys.Stdio.eprintln("bloodzip: duplicate archive name from inputs: $path"); 1 }
+        e => { std.sys.Stdio.eprintln("bloodzip: $e"); 2 }
+    }
+}

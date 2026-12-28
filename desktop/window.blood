@@ -1,0 +1,505 @@
+/// BloodZip desktop application (macOS): browse, create, extract and
+/// inspect ZIP archives through native dialogs, on top of the same
+/// `bloodzip.services` engine as the CLI.
+///
+/// Premium UI redesign v0.1.0 — native macOS look and feel.
+/// Operations run synchronously on the UI thread in this MVP (archives
+/// are capped by pkg/zip limits), so there is no fake progress: the
+/// status line reports the real outcome of each operation. Archive
+/// Health/Insights are computed from the listing by the pure core.
+namespace bloodzip.desktop
+
+@derive(Eq)
+pub enum Msg {
+    Open
+    Create
+    ExtractAll
+    ExtractSelected
+    Test
+    Preview
+    Theme
+    Sort
+    Overwrite
+    Row(u64)
+    Recent(u64)
+    Find { text: str }
+    Escape
+    Deflate
+}
+
+pub struct State {
+    pub archive: str = ""
+    pub rows: Vec<bloodzip.core.Info> = []
+    pub selected: Option<u64> = .None
+    pub sort_size: bool = false
+    pub overwrite: bool = false
+    pub dark: bool = true
+    pub status: str = "Open an archive, or create a ZIP."
+    pub health: str = ""
+    pub preview: str = ""
+    pub recent: Vec<str> = []
+    pub find: str = ""
+    pub deflate: bool = true
+}
+
+@derive(Copy)
+priv struct Look {
+    back: u32
+    surface: u32
+    text: u32
+    soft: u32
+    accent: u32
+    danger: u32
+    inspector_bg: u32
+    list_bg: u32
+}
+
+priv fn look(dark: bool) -> Look {
+    if dark {
+        Look { back: 0x111318, surface: 0x17191F, text: 0xF4F4F5, soft: 0xA1A1AA, accent: 0xE84759, danger: 0xF87171, inspector_bg: 0x242730, list_bg: 0x1C1F26 }
+    } else {
+        Look { back: 0xFFFFFF, surface: 0xF4F4F6, text: 0x20232B, soft: 0x737986, accent: 0xD92D43, danger: 0xB91C1C, inspector_bg: 0xF2F3F6, list_bg: 0xF1F1F1 }
+    }
+}
+
+priv fn ink(hex: u32) -> ui.Color {
+    ui.Color.srgb(((hex >> 16) & 255).to_u8(), ((hex >> 8) & 255).to_u8(), (hex & 255).to_u8(), 1.0)
+}
+
+fn size_text(n: u64) -> str {
+    if n < 1024u64 { return "$n B" }
+    if n < 1048576u64 { return "${n / 1024u64} KB" }
+    "${n / 1048576u64} MB"
+}
+
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn recent_file() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some { value: home } => .Some("$home/.bloodzip-recent.txt"),
+        .None => .None,
+    }
+}
+
+fn load_recent() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let path: str = match recent_file() {
+        .Some { value } => value,
+        .None => return Vec.new<str>(),
+    }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return Vec.new<str>()
+        std.Malformed { .. } => return Vec.new<str>()
+    }
+    let out: Vec<str> = Vec.new<str>()
+    for line in text.lines() {
+        if !line.is_empty() && out.len() < 8u64 {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+fn save_recent(s: State) needs { std.sys.Fs, std.sys.Env } {
+    let path: str = match recent_file() {
+        .Some { value } => value,
+        .None => return,
+    }
+    let text: str = ""
+    for p in s.recent.view_of() {
+        text.push("$p\n")
+    }
+    match try { std.sys.write_text(path, text)? } {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+fn policy_of(s: State) -> bloodzip.services.Overwrite {
+    if s.overwrite { bloodzip.services.Overwrite.Overwrite } else { bloodzip.services.Overwrite.Refuse }
+}
+
+fn load_archive(mut s: State, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let infos: Vec<bloodzip.core.Info> = try { bloodzip.services.list_archive(path)? } catch {
+        std.sys.IoError { path: p, kind } => { s.status = "cannot read $p ($kind)"; return false }
+        e => { s.status = "invalid archive: $e"; return false }
+    }
+    let rows: Vec<bloodzip.core.Info> = infos
+    if s.sort_size {
+        rows.sort_by { a, b => b.size.cmp(a.size) }
+    } else {
+        rows.sort_by { a, b => a.path.cmp(b.path) }
+    }
+    let h: bloodzip.core.Health = bloodzip.core.health_report(rows.view_of())
+    let warn: str = if h.unsafe_count > 0u64 {
+        " · WARNING: ${h.unsafe_count} unsafe path(s) — extraction will refuse"
+    } else if h.risky_ratio_count > 0u64 {
+        " · NOTE: ${h.risky_ratio_count} entr(ies) compress beyond 100:1"
+    } else { "" }
+    s.rows = rows
+    s.archive = path.clone()
+    s.selected = .None
+    s.preview = ""
+    s.health = "${h.file_count} files, ${h.dir_count} folders · ${size_text(h.total_size)} → ${size_text(h.compressed_size)} (saved ${bloodzip.core.saved_percent(h)}%) · largest: ${h.largest_path}$warn"
+    let kept: Vec<str> = Vec.new<str>()
+    kept.push(path.clone())
+    for r in s.recent.view_of() {
+        if r != path && kept.len() < 8u64 {
+            kept.push(r.clone())
+        }
+    }
+    s.recent = kept
+    save_recent(s)
+    s.status = "Opened ${bloodzip.services.base_name(path)} — ${h.file_count + h.dir_count} entries"
+    true
+}
+
+fn pick_dest_dir(title: str) -> Option<str> needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let opts: ui.desktop.OpenFileOptions = ui.desktop.OpenFileOptions {
+        title: .Some(title.clone())
+        can_choose_files: false
+        can_choose_directories: true
+    }
+    match ui.desktop.open_files(opts)? {
+        .Some { value: paths } if paths.len() > 0u64 => .Some(paths[0].clone()),
+        _ => .None,
+    }
+}
+
+fn handle(mut s: State, move msg: Msg) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Env } {
+    match msg {
+        .Find { text } => {
+            s.find = text
+        }
+        .Escape => {
+            s.find = ""
+            s.preview = ""
+            s.status = "ready"
+        }
+        .Deflate => {
+            s.deflate = !s.deflate
+            s.status = if s.deflate { "Compression: DEFLATE (smaller)" } else { "Compression: Store (no compression)" }
+        }
+        .Theme => {
+            s.dark = !s.dark
+            s.status = if s.dark { "Dark theme" } else { "Light theme" }
+        }
+        .Overwrite => {
+            s.overwrite = !s.overwrite
+            s.status = if s.overwrite { "Overwrite existing files: ON" } else { "Overwrite existing files: OFF (refuse)" }
+        }
+        .Sort => {
+            s.sort_size = !s.sort_size
+            if s.sort_size {
+                s.rows.sort_by { a, b => b.size.cmp(a.size) }
+            } else {
+                s.rows.sort_by { a, b => a.path.cmp(b.path) }
+            }
+            s.status = if s.sort_size { "Sorted by size" } else { "Sorted by name" }
+        }
+        .Row(i) => {
+            s.selected = .Some(i)
+        }
+        .Recent(i) => {
+            if i < s.recent.len() {
+                let path: str = s.recent[i].clone()
+                let _ = load_archive(mut s, path)
+            }
+        }
+        .Open => {
+            let opts: ui.desktop.OpenFileOptions = ui.desktop.OpenFileOptions {
+                title: .Some("Open archive")
+                allowed_extensions: ["zip"]
+            }
+            let picked: Option<Vec<str>> = try { ui.desktop.open_files(opts)? } catch {
+                e => { s.status = "file dialog failed: $e"; return true }
+            }
+            match picked {
+                .Some { value: paths } if paths.len() > 0u64 => {
+                    let _ = load_archive(mut s, paths[0].clone())
+                }
+                _ => s.status = "open cancelled",
+            }
+        }
+        .Create => {
+            let opts: ui.desktop.OpenFileOptions = ui.desktop.OpenFileOptions {
+                title: .Some("Choose files and folders to compress")
+                can_choose_directories: true
+                allows_multiple: true
+            }
+            let picked: Option<Vec<str>> = try { ui.desktop.open_files(opts)? } catch {
+                e => { s.status = "file dialog failed: $e"; return true }
+            }
+            let inputs: Vec<str> = match picked {
+                .Some { value } => value,
+                .None => {
+                    s.status = "create cancelled"
+                    return true
+                }
+            }
+            if inputs.is_empty() {
+                s.status = "nothing selected"
+                return true
+            }
+            let save_opts: ui.desktop.SaveFileOptions = ui.desktop.SaveFileOptions {
+                title: .Some("Create ZIP archive")
+                default_name: .Some("archive.zip")
+                allowed_extensions: ["zip"]
+            }
+            let target: Option<str> = try { ui.desktop.save_file(save_opts)? } catch {
+                e => { s.status = "save dialog failed: $e"; return true }
+            }
+            match target {
+                .Some { value: out } => {
+                    let size: u64 = try {
+                        bloodzip.services.compress_paths(inputs.view_of(), out, bloodzip.services.CompressOptions { deflated: s.deflate, allow_overwrite: true })?
+                    } catch {
+                        std.sys.IoError { path: p, kind } => { s.status = "cannot write $p ($kind)"; return true }
+                        bloodzip.services.Error.DuplicateName { path: p } => { s.status = "duplicate archive name: $p — pick files with distinct names"; return true }
+                        bloodzip.services.Error.NotRegular { path: p } => { s.status = "not a regular file or folder: $p"; return true }
+                        bloodzip.services.Error.AlreadyExists { path: p } => { s.status = "archive already exists: $p"; return true }
+                        bloodzip.services.Error.UnsafePath { path: p } => { s.status = "unsafe input name: $p"; return true }
+                        bloodzip.services.Error.MissingEntry { path: p } => { s.status = "missing entry: $p"; return true }
+                        e => { s.status = "compression failed: $e"; return true }
+                    }
+                    s.status = "created $out (${size} bytes from ${inputs.len()} input(s))"
+                    let _ = load_archive(mut s, out)
+                }
+                .None => s.status = "create cancelled",
+            }
+        }
+        .ExtractAll => {
+            if s.archive.is_empty() {
+                s.status = "open an archive first"
+                return true
+            }
+            let dest: Option<str> = try { pick_dest_dir("Extract to")? } catch {
+                e => { s.status = "file dialog failed: $e"; return true }
+            }
+            match dest {
+                .Some { value: dir } => {
+                    let root: str = bloodzip.core.single_root(s.rows.view_of())
+                    let smart: bool = !root.is_empty() && bloodzip.services.base_name(dir) == root
+                    let count: u64 = try {
+                        if smart {
+                            bloodzip.services.extract_archive_stripped(s.archive, dir, "$root/", policy_of(s))?
+                        } else {
+                            bloodzip.services.extract_archive_policy(s.archive, dir, policy_of(s))?
+                        }
+                    } catch {
+                        std.sys.IoError { path: p, kind } => { s.status = "cannot write $p ($kind)"; return true }
+                        bloodzip.services.Error.UnsafePath { path: p } => { s.status = "unsafe archive entry refused: $p"; return true }
+                        bloodzip.services.Error.AlreadyExists { path: p } => { s.status = "already exists (turn Overwrite on to replace): $p"; return true }
+                        bloodzip.services.Error.NotRegular { path: p } => { s.status = "not a regular file: $p"; return true }
+                        bloodzip.services.Error.MissingEntry { path: p } => { s.status = "missing entry: $p"; return true }
+                        bloodzip.services.Error.DuplicateName { path: p } => { s.status = "duplicate name: $p"; return true }
+                        e => { s.status = "invalid archive: $e"; return true }
+                    }
+                    s.status = if smart {
+                        "Smart Extract: avoided duplicate '$root' folder — extracted $count entries to $dir"
+                    } else {
+                        "extracted $count entries to $dir"
+                    }
+                }
+                .None => s.status = "extract cancelled",
+            }
+        }
+        .ExtractSelected => {
+            if s.archive.is_empty() || s.selected is .None {
+                s.status = "select an entry first"
+                return true
+            }
+            let idx: u64 = match s.selected { .Some { value } => value, .None => 0u64 }
+            if idx >= s.rows.len() {
+                s.status = "selection is stale — reopen the archive"
+                return true
+            }
+            let name: str = s.rows[idx].path.clone()
+            let dest: Option<str> = try { pick_dest_dir("Extract to")? } catch {
+                e => { s.status = "file dialog failed: $e"; return true }
+            }
+            match dest {
+                .Some { value: dir } => {
+                    let _ = try { bloodzip.services.extract_entry_policy(s.archive, dir, name, policy_of(s))? } catch {
+                        std.sys.IoError { path: p, kind } => { s.status = "cannot write $p ($kind)"; return true }
+                        bloodzip.services.Error.UnsafePath { path: p } => { s.status = "unsafe archive entry refused: $p"; return true }
+                        bloodzip.services.Error.AlreadyExists { path: p } => { s.status = "already exists (turn Overwrite on to replace): $p"; return true }
+                        bloodzip.services.Error.MissingEntry { path: p } => { s.status = "entry vanished: $p"; return true }
+                        bloodzip.services.Error.NotRegular { path: p } => { s.status = "not a regular file: $p"; return true }
+                        bloodzip.services.Error.DuplicateName { path: p } => { s.status = "duplicate name: $p"; return true }
+                        e => { s.status = "invalid archive: $e"; return true }
+                    }
+                    s.status = "extracted $name to $dir"
+                }
+                .None => s.status = "extract cancelled",
+            }
+        }
+        .Test => {
+            if s.archive.is_empty() {
+                s.status = "open an archive first"
+                return true
+            }
+            let count: u64 = try { bloodzip.services.test_archive(s.archive)? } catch {
+                std.sys.IoError { path: p, kind } => { s.status = "cannot read $p ($kind)"; return true }
+                e => { s.status = "integrity FAILED: $e"; return true }
+            }
+            s.status = "integrity ok: $count entries verified (CRC)"
+        }
+        .Preview => {
+            if s.archive.is_empty() || s.selected is .None {
+                s.status = "select an entry, then Preview"
+                return true
+            }
+            let idx: u64 = match s.selected { .Some { value } => value, .None => 0u64 }
+            if idx >= s.rows.len() {
+                s.status = "selection is stale — reopen the archive"
+                return true
+            }
+            let info: bloodzip.core.Info = s.rows[idx].clone()
+            if bloodzip.core.is_dir_entry(info.path) {
+                s.preview = "(folder)"
+                return true
+            }
+            let data: Vec<u8> = try { std.sys.Fs.read(s.archive)? } catch {
+                std.sys.IoError { path: p, kind } => { s.status = "cannot read $p ($kind)"; return true }
+            }
+            let bytes: Vec<u8> = try { bloodzip.core.entry_bytes(data.view_of(), info.path)? } catch {
+                e => { s.status = "cannot read entry: $e"; return true }
+            }
+            let binary: bool = false
+            let limit: u64 = std.num.min(bytes.len(), 6000u64)
+            for i in 0..limit {
+                if bytes[i] == 0u8 { binary = true }
+            }
+            s.preview = if binary {
+                "(binary entry, ${bytes.len()} bytes — no preview)".clone()
+            } else {
+                std.text.from_utf8_lossy(bytes.view_of()[0..limit])
+            }
+            s.status = "previewing ${info.path}"
+        }
+    }
+    true
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let c: Look = look(s.dark)
+    let root = v.style(ui.Style { bg: .Some(ink(c.back)), pad: ui.Insets.all(12.0) })
+    let card = v.style(ui.Style { bg: .Some(ink(c.surface)), pad: ui.Insets.all(10.0), radius: 8.0 })
+    let text_id = v.style(ui.Style { color: .Some(ink(c.text)) })
+    let soft_id = v.style(ui.Style { color: .Some(ink(c.soft)) })
+    let danger_id = v.style(ui.Style { color: .Some(ink(c.danger)) })
+    let btn = v.style(ui.Style {
+        bg: .Some(ink(c.surface)), color: .Some(ink(c.text))
+        pad: ui.Insets.xy(12.0, 7.0), radius: 8.0
+    })
+    let btn_accent = v.style(ui.Style {
+        bg: .Some(ink(c.accent)), color: .Some(ink(0xFFFFFF))
+        pad: ui.Insets.xy(12.0, 7.0), radius: 8.0
+    })
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Escape)
+        v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, .Open)
+        v.key(.Char { ch: 101u32 }, ui.Mods { cmd: true }, .ExtractAll)
+        v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true }, .Create)
+        v.row("toolbar", ui.Box { gap: 6.0, align: .Center, h: .Fixed(36.0) }) { mut v =>
+            v.button_styled("open", "Open", btn, .Open)
+            v.button_styled("create", "Create ZIP", btn_accent, .Create)
+            v.button_styled("extract", "Extract all", btn, .ExtractAll)
+            v.button_styled("extractsel", "Extract selected", btn_accent, .ExtractSelected)
+            v.button_styled("test", "Test", btn, .Test)
+            v.button_styled("sort", if s.sort_size { "Sort: size" } else { "Sort: name" }, btn, .Sort)
+            v.button_styled("over", if s.overwrite { "Overwrite: on" } else { "Overwrite: off" }, btn, .Overwrite)
+            v.button_styled("preview", "Preview", btn, .Preview)
+            v.button_styled("deflate", if s.deflate { "Deflate" } else { "Store" }, btn, .Deflate)
+            v.field("find", "Search entries", s.find, ui.FieldSpec { w: .Fixed(210.0), h: .Fixed(28.0), style: btn }) { move t => .Find { text: t } }
+        }
+        if s.health.contains("WARNING") {
+            v.text("health", s.health.clone(), danger_id)
+        } else if !s.health.is_empty() {
+            v.text("health", s.health.clone(), text_id)
+        }
+        v.col("listcard", ui.Box { h: .Fill, style: card }) { mut v =>
+            if s.rows.is_empty() {
+                v.text("empty", if s.archive.is_empty() { "Open a ZIP archive to browse it here." } else { "This archive is empty." }, soft_id)
+            } else {
+                v.scroll("entries", ui.Box { h: .Fill }) { mut v =>
+                    let shown: u64 = std.num.min(s.rows.len(), 200u64)
+                    for i in 0..shown {
+                        let info: bloodzip.core.Info = s.rows[i].clone()
+                        if !s.find.is_empty() && !lower(info.path).contains(lower(s.find.trim())) { continue }
+                        let is_sel: bool = s.selected == .Some(i)
+                        let row_style = v.style(ui.Style {
+                            bg: if is_sel { .Some(ink(c.accent)) } else { .Some(ink(c.list_bg)) }
+                            pad: ui.Insets.xy(8.0, 5.0), radius: 6.0
+                        })
+                        let label_id = v.style(ui.Style { color: .Some(if is_sel { ink(0xFFFFFF) } else { ink(c.text) }) })
+                        let size_lbl: str = if bloodzip.core.is_dir_entry(info.path) {
+                            "folder"
+                        } else {
+                            "${size_text(info.size)} → ${size_text(info.compressed_size)}"
+                        }
+                        let name_and_size: str = if bloodzip.core.is_dir_entry(info.path) {
+                            "${info.path}  folder"
+                        } else {
+                            "${info.path}  ${size_lbl}"
+                        }
+                        v.row_ix(i, ui.Box { style: row_style }) { mut v =>
+                            v.text("t", name_and_size, label_id)
+                            v.on_click(.Row(i))
+                        }
+                    }
+                    if s.rows.len() > 200u64 {
+                        v.text("more", "…and ${s.rows.len() - 200u64} more entries", soft_id)
+                    }
+                }
+            }
+        }
+        if !s.preview.is_empty() {
+            v.col("previewcard", ui.Box { style: card }) { mut v =>
+                v.text("preview", s.preview.clone(), text_id)
+            }
+        }
+        if !s.recent.is_empty() {
+            v.row("recent", ui.Box { gap: 6.0 }) { mut v =>
+                v.text("rlabel", "Recent:", soft_id)
+                let shown: u64 = std.num.min(s.recent.len(), 5u64)
+                for i in 0..shown {
+                    v.button_styled("recent${i}", bloodzip.services.base_name(s.recent[i]), btn, .Recent(i))
+                }
+            }
+        }
+        v.row("statusbar", ui.Box { gap: 12.0, h: .Fixed(28.0) }) { mut v =>
+            let t = v.style(ui.Style { color: .Some(ink(c.text)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+            v.text("st", s.status.clone(), t)
+            if !s.archive.is_empty() {
+                let sel_text: str = match s.selected {
+                    .Some { value: idx } => "1 selected",
+                    .None => "none selected",
+                }
+                v.text("scounts", "${s.rows.len()} entries · $sel_text", soft_id)
+            }
+            v.text("sver", "BloodZip v0.1.0", soft_id)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.desktop.Host.Live, ui.desktop.DesktopSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let s: State = State { recent: load_recent() }
+        // `BloodZip archive.zip` (or Finder "Open With") opens it directly.
+        let argv: Vec<str> = std.os.args()
+        if argv.len() > 0u64 && !argv[0].starts_with("-") {
+            let _ = load_archive(mut s, argv[0].clone())
+        }
+        ui.app.run("BloodZip", 1100.0, 720.0, s, draw) { mut s, move msg, mut _cmds =>
+            let _ = handle(mut s, move msg)
+        }
+    }
+}
