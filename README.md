@@ -261,7 +261,7 @@ All notable changes to BloodZip v0.1.0 are documented in `CHANGELOG.md`.
 
 - **GitHub:** https://github.com/nikhilmaheshwaricd/bloodzip
 - **Issues:** Use GitHub Issues for bug reports and feature requests
-- **Security:** See `SECURITY.md`; email security reports to [security@nikhilmaheshwaricd.dev](mailto:security@nikhilmaheshwaricd.dev)
+- **Security:** See `SECURITY.md`; email security reports to [nikhilmaheshwaricd@gmail.com](mailto:nikhilmaheshwaricd@gmail.com)
 - **Discussions:** GitHub Discussions for Q&A and show-and-tell
 
 **BloodZip — Your files. Your machine. No bloat. Built with Blood.**

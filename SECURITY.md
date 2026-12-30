@@ -86,4 +86,4 @@ bloodzip extract archive.zip -o ./out --skip-existing  # → Skip
 
 ## Questions or Concerns?
 
-Open a [GitHub Issue](https://github.com/nikhilmaheshwaricd/bloodzip/issues) labeled `security` or contact [security@nikhilmaheshwaricd.dev](mailto:security@nikhilmaheshwaricd.dev).
+Open a [GitHub Issue](https://github.com/nikhilmaheshwaricd/bloodzip/issues) labeled `security` or contact [nikhilmaheshwaricd@gmail.com](mailto:nikhilmaheshwaricd@gmail.com).
