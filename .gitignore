@@ -1,0 +1,24 @@
+# BloodZip gitignore
+# Build artifacts
+/bin/
+/bin/bloodzip
+/bin/bloodzip-test
+/test-desktop
+
+# Packaging artifacts
+/build/
+BuildZip-*.dmg
+bloodzip-*-macos-arm64.tar.gz
+SHA256SUMS.txt
+
+# Test artifacts and extracted data
+extracted_*
+sidebar_*
+final_test*.zip
+*.zip (if too broad, be specific)
+
+# OS-generated
+.DS_Store
+
+# Planning (local only)
+.planning/
